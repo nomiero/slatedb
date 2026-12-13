@@ -53,6 +53,30 @@ pub const DEFAULT_META_CACHE_CAPACITY: u64 = 128 * 1024 * 1024;
 pub type CacheLoader =
     Box<dyn FnOnce() -> BoxFuture<'static, Result<CachedEntry, crate::Error>> + Send + 'static>;
 
+/// A placeholder [`DbCache`] for a table store without a cache. It has no values.
+#[derive(Debug)]
+pub enum NoDbCache {}
+
+#[async_trait]
+impl DbCache for NoDbCache {
+    async fn get(
+        &self,
+        _kind: CacheKind,
+        _key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, crate::Error> {
+        match *self {}
+    }
+    async fn insert(&self, _key: CachedKey, _value: CachedEntry) {
+        match *self {}
+    }
+    async fn remove(&self, _key: &CachedKey) {
+        match *self {}
+    }
+    fn entry_count(&self) -> u64 {
+        match *self {}
+    }
+}
+
 /// The result of a cache lookup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CacheLookup {
