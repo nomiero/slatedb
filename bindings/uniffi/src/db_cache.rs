@@ -40,7 +40,20 @@ impl From<MokaCacheOptions> for moka::MokaCacheOptions {
 /// Database cache used to store blocks in memory.
 #[derive(uniffi::Object)]
 pub struct DbCache {
-    pub(crate) inner: Arc<dyn slatedb::db_cache::DbCache>,
+    pub(crate) inner: Arc<SplitCache>,
+}
+
+impl DbCache {
+    /// Uses `cache` for blocks and for metadata.
+    fn unified(cache: Arc<dyn slatedb::db_cache::DbCache>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(
+                SplitCache::new()
+                    .with_block_cache(Some(cache.clone()))
+                    .with_meta_cache(Some(cache)),
+            ),
+        })
+    }
 }
 
 #[uniffi::export]
@@ -48,17 +61,17 @@ impl DbCache {
     /// Creates a new Foyer based DB cache.
     #[uniffi::constructor]
     pub fn new_foyer_cache(options: FoyerCacheOptions) -> Result<Arc<Self>, Error> {
-        Ok(Arc::new(Self {
-            inner: Arc::new(foyer::FoyerCache::new_with_opts(options.into())),
-        }))
+        Ok(Self::unified(Arc::new(foyer::FoyerCache::new_with_opts(
+            options.into(),
+        ))))
     }
 
     /// Creates a new Moka based DB cache.
     #[uniffi::constructor]
     pub fn new_moka_cache(options: MokaCacheOptions) -> Result<Arc<Self>, Error> {
-        Ok(Arc::new(Self {
-            inner: Arc::new(moka::MokaCache::new_with_opts(options.into())),
-        }))
+        Ok(Self::unified(Arc::new(moka::MokaCache::new_with_opts(
+            options.into(),
+        ))))
     }
 
     /// Creates a new split cache with separate block and metadata capacities.
@@ -72,7 +85,7 @@ impl DbCache {
                 .with_block_cache(Some(block_cache.inner.clone()))
                 .with_meta_cache(Some(meta_cache.inner.clone()))
                 .build(),
-        ) as Arc<dyn slatedb::db_cache::DbCache>;
+        );
         Ok(Arc::new(Self { inner }))
     }
 }
