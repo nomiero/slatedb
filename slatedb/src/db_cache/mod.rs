@@ -311,6 +311,15 @@ impl CacheTarget {
     }
 }
 
+/// Who owns a cache, and so who closes it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CacheOwner {
+    /// SlateDB made the cache. `Db::close` or `DbReader::close` closes it.
+    Db,
+    /// The caller passed the cache in and may share it, so SlateDB leaves it open.
+    Caller,
+}
+
 /// A [`DbCache`] paired with the `db_cache_id` to use for it.
 ///
 /// Built by [`with_db_cache`](crate::db::builder::DbBuilder::with_db_cache) to keep the
@@ -319,11 +328,16 @@ impl CacheTarget {
 pub(crate) struct DbCacheAndScope {
     pub cache: Arc<dyn DbCache>,
     pub db_cache_id: u64,
+    pub owner: CacheOwner,
 }
 
 impl DbCacheAndScope {
-    pub(crate) fn new(cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
-        Self { cache, db_cache_id }
+    pub(crate) fn new(cache: Arc<dyn DbCache>, db_cache_id: u64, owner: CacheOwner) -> Self {
+        Self {
+            cache,
+            db_cache_id,
+            owner,
+        }
     }
 }
 
@@ -659,6 +673,8 @@ pub(crate) struct DbCacheWrapper {
     stats: DbCacheStats,
     system_clock: Arc<dyn SystemClock>,
     cache: Arc<dyn DbCache>,
+    /// Decides whether [`DbCache::close`] closes the wrapped cache.
+    owner: CacheOwner,
     /// Identifier applied to every key passed through this wrapper, supplied by
     /// the caller of [`Self::new`]. This prevents different `DbCacheWrapper`
     /// instances backed by different logical `Db`s from clobbering each other's entries
@@ -680,10 +696,17 @@ impl DbCacheWrapper {
         Self {
             stats: DbCacheStats::new(recorder),
             cache,
+            owner: CacheOwner::Db,
             db_cache_id,
             last_err_log_time: Mutex::new(None),
             system_clock,
         }
+    }
+
+    /// Sets who owns the wrapped cache. The default is [`CacheOwner::Db`].
+    pub(crate) fn with_owner(mut self, owner: CacheOwner) -> Self {
+        self.owner = owner;
+        self
     }
 }
 
@@ -781,7 +804,10 @@ impl DbCache for DbCacheWrapper {
     }
 
     async fn close(&self) -> Result<(), crate::Error> {
-        self.cache.close().await
+        match self.owner {
+            CacheOwner::Db => self.cache.close().await,
+            CacheOwner::Caller => Ok(()),
+        }
     }
 
     async fn flush_to_disk(&self) -> Result<(), crate::Error> {
@@ -798,71 +824,6 @@ impl DbCache for DbCacheWrapper {
         let result = self.cache.fetch(kind, scoped_key, loader).await;
         self.record_fetch_outcome(kind, &result);
         result
-    }
-}
-
-/// Wraps a user-provided [`DbCache`] so that [`DbCache::close`] becomes a no-op.
-///
-/// SlateDB does not own caches passed in via `with_db_cache`: the caller may be sharing one
-/// cache across several `Db`/`DbReader` instances, so the first `Db::close()` must not shut
-/// it down for the others. The caller closes the inner cache themselves once every instance
-/// using it is closed.
-///
-/// Note: every trait method must be forwarded explicitly, including the ones with default
-/// implementations. Falling back to a default here would silently replace the inner cache's
-/// behavior (e.g. foyer's dedup-aware `fetch`) for user-provided caches only.
-pub(crate) struct UnownedDbCache {
-    inner: Arc<dyn DbCache>,
-}
-
-impl UnownedDbCache {
-    pub(crate) fn new(inner: Arc<dyn DbCache>) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait]
-impl DbCache for UnownedDbCache {
-    async fn get(
-        &self,
-        kind: CacheKind,
-        key: &CachedKey,
-    ) -> Result<Option<CachedEntry>, crate::Error> {
-        self.inner.get(kind, key).await
-    }
-
-    async fn insert(&self, key: CachedKey, value: CachedEntry) {
-        self.inner.insert(key, value).await
-    }
-
-    async fn remove(&self, key: &CachedKey) {
-        self.inner.remove(key).await
-    }
-
-    fn entry_count(&self) -> u64 {
-        self.inner.entry_count()
-    }
-
-    /// The point of this type: never propagate close to a cache we don't own.
-    async fn close(&self) -> Result<(), crate::Error> {
-        Ok(())
-    }
-
-    async fn flush_scope(&self, db_cache_id: u64) -> Result<(), crate::Error> {
-        self.inner.flush_scope(db_cache_id).await
-    }
-
-    async fn flush_to_disk(&self) -> Result<(), crate::Error> {
-        self.inner.flush_to_disk().await
-    }
-
-    async fn fetch(
-        &self,
-        kind: CacheKind,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        self.inner.fetch(kind, key, loader).await
     }
 }
 
@@ -1072,7 +1033,7 @@ pub(crate) mod test_utils {
 
 #[cfg(test)]
 mod tests {
-    use super::CacheKind;
+    use super::{CacheKind, CacheOwner};
 
     use crate::db_cache::{
         CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache, DbCacheWrapper,
@@ -1888,14 +1849,12 @@ mod tests {
         build_test_sst(&sst_format, 1).await
     }
 
-    /// Canary for `UnownedDbCache`'s delegation: every defaulted trait method must be
-    /// forwarded to the inner cache — except `close()`, which must be suppressed. If a
-    /// forwarding method is dropped (e.g. when a new defaulted method is added to
-    /// `DbCache`), the trait default runs against the wrapper instead of the inner
-    /// cache's override and this test fails.
+    /// Canary for a [`DbCacheWrapper`] that does not own its cache. The fetch methods must reach
+    /// the inner cache's overrides, `flush_to_disk()` must flush the wrapper's scope, and
+    /// `close()` must not reach the inner cache.
     #[tokio::test]
-    async fn test_unowned_cache_suppresses_close_and_forwards_overrides() {
-        use crate::db_cache::{CacheLoader, UnownedDbCache};
+    async fn test_unowned_wrapper_suppresses_close_and_forwards_overrides() {
+        use crate::db_cache::CacheLoader;
         use crate::format::block::Block;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1911,7 +1870,6 @@ mod tests {
         struct ProbeCache {
             close_called: AtomicBool,
             flush_scope_called: AtomicBool,
-            flush_to_disk_called: AtomicBool,
             marker: CachedEntry,
         }
 
@@ -1937,10 +1895,6 @@ mod tests {
                 self.flush_scope_called.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            async fn flush_to_disk(&self) -> Result<(), crate::Error> {
-                self.flush_to_disk_called.store(true, Ordering::SeqCst);
-                Ok(())
-            }
             async fn fetch(
                 &self,
                 _kind: CacheKind,
@@ -1956,10 +1910,15 @@ mod tests {
         let probe = Arc::new(ProbeCache {
             close_called: AtomicBool::new(false),
             flush_scope_called: AtomicBool::new(false),
-            flush_to_disk_called: AtomicBool::new(false),
             marker,
         });
-        let unowned = UnownedDbCache::new(probe.clone());
+        let unowned = DbCacheWrapper::new(
+            probe.clone(),
+            &MetricsRecorderHelper::noop(),
+            Arc::new(DefaultSystemClock::default()),
+            0,
+        )
+        .with_owner(CacheOwner::Caller);
 
         let loader = || -> CacheLoader {
             Box::new(|| Box::pin(async { Ok(CachedEntry::with_block(&build_block(b"loader"))) }))
@@ -1997,16 +1956,11 @@ mod tests {
             "close() must not propagate to a cache slatedb does not own"
         );
 
-        unowned.flush_scope(0).await.unwrap();
-        assert!(
-            probe.flush_scope_called.load(Ordering::SeqCst),
-            "flush_scope was not forwarded to the inner cache"
-        );
-
+        // The wrapper flushes only its own scope of the inner cache.
         unowned.flush_to_disk().await.unwrap();
         assert!(
-            probe.flush_to_disk_called.load(Ordering::SeqCst),
-            "flush_to_disk was not forwarded to the inner cache"
+            probe.flush_scope_called.load(Ordering::SeqCst),
+            "flush_to_disk was not forwarded to the inner cache as flush_scope"
         );
     }
 }
