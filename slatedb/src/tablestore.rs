@@ -16,6 +16,7 @@ use object_store::{coalesce_ranges, OBJECT_STORE_COALESCE_DEFAULT};
 use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
 use slatedb_common::ObjectMetadata;
+use std::future::Future;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -25,8 +26,7 @@ use crate::block_cache_policy::{should_cache_data_block, BlockCachePolicy};
 use crate::bytes_range::BytesRange;
 use crate::db_cache::{CacheFetch, CacheLookup, CacheTarget};
 use crate::db_cache::{
-    CacheLoader, CachedEntry, CachedKey, DbCache, DbCacheWrapper, DefaultDbCache,
-    EncodedCachedFilter,
+    CachedEntry, CachedKey, DbCache, DbCacheWrapper, DefaultDbCache, EncodedCachedFilter,
 };
 use crate::db_state::{SsTableHandle, SsTableId, SstEpoch, SstType};
 use crate::error::SlateDBError;
@@ -495,11 +495,9 @@ impl<C: DbCache> TableStore<C> {
             // and on the rare foyer-machinery error an insert would likely fail too.
             let fetch = if cache_blocks {
                 cache
-                    .fetch(
-                        CacheKind::Filter,
-                        cache_key.clone(),
-                        self.read_loader(handle, CacheTarget::Filters, segment.clone()),
-                    )
+                    .fetch(CacheKind::Filter, cache_key.clone(), || {
+                        self.read_entry(handle, CacheTarget::Filters, segment.clone())
+                    })
                     .await
                     .ok()
             } else {
@@ -556,11 +554,9 @@ impl<C: DbCache> TableStore<C> {
             // See `read_filters` for the rationale on the fall-through path.
             let entry = if cache_blocks {
                 cache
-                    .fetch(
-                        CacheKind::Stats,
-                        cache_key,
-                        self.read_loader(handle, CacheTarget::Stats, segment.clone()),
-                    )
+                    .fetch(CacheKind::Stats, cache_key, || {
+                        self.read_entry(handle, CacheTarget::Stats, segment.clone())
+                    })
                     .await
                     .ok()
                     .map(|fetch| fetch.entry)
@@ -617,11 +613,9 @@ impl<C: DbCache> TableStore<C> {
             // See `read_filters` for the rationale on the fall-through path.
             let fetch = if cache_blocks {
                 cache
-                    .fetch(
-                        CacheKind::Index,
-                        cache_key,
-                        self.read_loader(handle, CacheTarget::Index, segment.clone()),
-                    )
+                    .fetch(CacheKind::Index, cache_key, || {
+                        self.read_entry(handle, CacheTarget::Index, segment.clone())
+                    })
                     .await
                     .ok()
             } else {
@@ -649,19 +643,19 @@ impl<C: DbCache> TableStore<C> {
         Ok(Arc::new(index))
     }
 
-    /// Build a [`CacheLoader`] for a section-level cache entry (filter, stats,
+    /// Build the load future for a section-level cache entry (filter, stats,
     /// or index). Panics on [`CacheTarget::Data`]: data blocks resolve through
-    /// [`Self::block_loader`] because they require a block index lookup.
+    /// [`Self::block_entry`] because they require a block index lookup.
     ///
     /// Called on every cached read, including hits where the loader never runs,
     /// so it only captures cheap handles; the SST path is resolved inside the
     /// loader.
-    fn read_loader(
+    fn read_entry(
         &self,
         handle: &SsTableHandle,
         target: CacheTarget,
         segment: Option<Bytes>,
-    ) -> CacheLoader {
+    ) -> impl Future<Output = Result<CachedEntry, crate::Error>> + Send + 'static {
         let id = handle.id;
         let info = handle.info.clone();
         let object_store = self.object_store.clone();
@@ -669,61 +663,59 @@ impl<C: DbCache> TableStore<C> {
         let sst_format = self.sst_format.clone();
         let tag =
             ObjectStoreCallTag::new_with_segment(self.kind, SstType::from(&handle.id), segment);
-        Box::new(move || {
-            Box::pin(async move {
-                let path = path_resolver.sst_path(&id);
-                // Only the stats arm can produce `None` (stats_len > 0 but no
-                // stats decoded); filters and index always yield an entry.
-                let entry = read_with_validation_retry(tag, async |tag| {
-                    let obj = ReadOnlyObject {
-                        object_store: object_store.clone(),
-                        path: path.clone(),
-                        tag,
-                    };
-                    match target.clone() {
-                        CacheTarget::Filters => {
-                            let filters = sst_format
-                                .read_filters(&info, &obj)
-                                .await
-                                .map_err(|e| e.with_path(&obj.path))?;
-                            Ok(Some(CachedEntry::with_filters(&filters)))
-                        }
-                        CacheTarget::Stats => {
-                            let stats = sst_format
-                                .read_stats(&info, &obj)
-                                .await
-                                .map_err(|e| e.with_path(&obj.path))?;
-                            Ok(stats.map(|s| CachedEntry::with_sst_stats(Arc::new(s))))
-                        }
-                        CacheTarget::Index => {
-                            let index = sst_format
-                                .read_index(&info, &obj)
-                                .await
-                                .map_err(|e| e.with_path(&obj.path))?;
-                            Ok(Some(CachedEntry::with_sst_index(Arc::new(index))))
-                        }
-                        CacheTarget::Data(_) => {
-                            unreachable!("data blocks use block_loader, not read_loader")
-                        }
+        async move {
+            let path = path_resolver.sst_path(&id);
+            // Only the stats arm can produce `None` (stats_len > 0 but no
+            // stats decoded); filters and index always yield an entry.
+            let entry = read_with_validation_retry(tag, async |tag| {
+                let obj = ReadOnlyObject {
+                    object_store: object_store.clone(),
+                    path: path.clone(),
+                    tag,
+                };
+                match target.clone() {
+                    CacheTarget::Filters => {
+                        let filters = sst_format
+                            .read_filters(&info, &obj)
+                            .await
+                            .map_err(|e| e.with_path(&obj.path))?;
+                        Ok(Some(CachedEntry::with_filters(&filters)))
                     }
-                })
-                .await?;
-                entry.ok_or_else(|| {
-                    crate::Error::data("stats_len > 0 but read_stats returned no stats".to_string())
-                })
+                    CacheTarget::Stats => {
+                        let stats = sst_format
+                            .read_stats(&info, &obj)
+                            .await
+                            .map_err(|e| e.with_path(&obj.path))?;
+                        Ok(stats.map(|s| CachedEntry::with_sst_stats(Arc::new(s))))
+                    }
+                    CacheTarget::Index => {
+                        let index = sst_format
+                            .read_index(&info, &obj)
+                            .await
+                            .map_err(|e| e.with_path(&obj.path))?;
+                        Ok(Some(CachedEntry::with_sst_index(Arc::new(index))))
+                    }
+                    CacheTarget::Data(_) => {
+                        unreachable!("data blocks use block_entry, not read_entry")
+                    }
+                }
             })
-        })
+            .await?;
+            entry.ok_or_else(|| {
+                crate::Error::data("stats_len > 0 but read_stats returned no stats".to_string())
+            })
+        }
     }
 
-    /// Like [`Self::read_loader`], this runs on every cached block read, so it
+    /// Like [`Self::read_entry`], this runs on every cached block read, so it
     /// only captures cheap handles and resolves the SST path inside the loader.
-    fn block_loader(
+    fn block_entry(
         &self,
         handle: &SsTableHandle,
         index: Arc<SsTableIndexOwned>,
         block_num: usize,
         segment: Option<Bytes>,
-    ) -> CacheLoader {
+    ) -> impl Future<Output = Result<CachedEntry, crate::Error>> + Send + 'static {
         let id = handle.id;
         let info = handle.info.clone();
         let object_store = self.object_store.clone();
@@ -731,24 +723,22 @@ impl<C: DbCache> TableStore<C> {
         let sst_format = self.sst_format.clone();
         let tag =
             ObjectStoreCallTag::new_with_segment(self.kind, SstType::from(&handle.id), segment);
-        Box::new(move || {
-            Box::pin(async move {
-                let path = path_resolver.sst_path(&id);
-                let block = read_with_validation_retry(tag, async |tag| {
-                    let obj = ReadOnlyObject {
-                        object_store: object_store.clone(),
-                        path: path.clone(),
-                        tag,
-                    };
-                    sst_format
-                        .read_block(&info, &index, block_num, &obj)
-                        .await
-                        .map_err(|e| e.with_path(&obj.path))
-                })
-                .await?;
-                Ok(CachedEntry::with_block(&block))
+        async move {
+            let path = path_resolver.sst_path(&id);
+            let block = read_with_validation_retry(tag, async |tag| {
+                let obj = ReadOnlyObject {
+                    object_store: object_store.clone(),
+                    path: path.clone(),
+                    tag,
+                };
+                sst_format
+                    .read_block(&info, &index, block_num, &obj)
+                    .await
+                    .map_err(|e| e.with_path(&obj.path))
             })
-        })
+            .await?;
+            Ok(CachedEntry::with_block(&block))
+        }
     }
 
     #[allow(dead_code)]
@@ -888,7 +878,7 @@ impl<C: DbCache> TableStore<C> {
                 let block_num = blocks.start;
                 let offset = index.offset(block_num);
                 let cache_key: CachedKey = (handle.id, offset).into();
-                let loader = self.block_loader(handle, index.clone(), block_num, segment.clone());
+                let loader = || self.block_entry(handle, index.clone(), block_num, segment.clone());
                 if let Ok(fetch) = cache.fetch(CacheKind::Block, cache_key, loader).await {
                     if let Some(block) = fetch.entry.block() {
                         let (cache_hits, cache_misses) = match fetch.lookup {
@@ -1368,6 +1358,7 @@ fn slatedb_io_error() -> SlateDBError {
 mod tests {
     use crate::config::TracingOptions;
     use crate::db_cache::CacheKind;
+    use crate::db_cache::NoDbCache;
     use crate::read_trace::{ReadTrace, SstTraceLevel};
     use crate::types::KeyValue;
     use bytes::Bytes;
@@ -2288,7 +2279,7 @@ mod tests {
                     .unwrap();
 
                 let meta_cache = Arc::new(TestCache::new());
-                let cache: Option<Arc<SplitCache>> = if cache_enabled {
+                let cache: Option<Arc<SplitCache<NoDbCache, TestCache>>> = if cache_enabled {
                     Some(Arc::new(
                         SplitCache::new().with_meta_cache(Some(meta_cache)),
                     ))
@@ -2387,7 +2378,7 @@ mod tests {
 
     struct ReadBlocksSpanTest {
         writer: TableStore,
-        reader: TableStore<SplitCache>,
+        reader: TableStore<SplitCache<TestCache, NoDbCache>>,
         block_cache: Arc<TestCache>,
         handle: SsTableHandle,
         index: Arc<SsTableIndexOwned>,

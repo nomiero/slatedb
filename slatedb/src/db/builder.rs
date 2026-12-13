@@ -136,7 +136,6 @@ use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
 use crate::config::{EpochClaim, Settings, SstBlockSize};
 use crate::db::{Db, DbInner};
-use crate::db_cache::SplitCache;
 use crate::db_cache::{CacheOwner, DbCache, DbCacheAndScope, DbCacheWrapper, DefaultDbCache};
 use crate::db_reader::{DbReader, DbReaderMode};
 use crate::db_status::{ClosedResultWriter, DbStatusManager};
@@ -2181,16 +2180,18 @@ fn default_filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
     vec![Arc::new(BloomFilterPolicy::new(10))]
 }
 
+#[cfg(any(feature = "foyer", feature = "moka"))]
 fn default_db_cache() -> Option<DbCacheAndScope<DefaultDbCache>> {
-    let block_cache = default_block_cache();
-    let meta_cache = default_meta_cache();
-    let cache = Arc::new(
-        SplitCache::new()
-            .with_block_cache(block_cache)
-            .with_meta_cache(meta_cache)
-            .build(),
-    );
-    Some(DbCacheAndScope::new(cache, 0, CacheOwner::Db))
+    Some(DbCacheAndScope::new(
+        Arc::new(crate::db_cache::new_default_db_cache()),
+        0,
+        CacheOwner::Db,
+    ))
+}
+
+#[cfg(not(any(feature = "foyer", feature = "moka")))]
+fn default_db_cache() -> Option<DbCacheAndScope<DefaultDbCache>> {
+    None
 }
 
 /// Specifies the source database and checkpoint for a clone operation.
@@ -2402,54 +2403,6 @@ fn instrumented_retrying_object_store(
         system_clock,
         max_retries,
     ))
-}
-
-#[allow(unreachable_code)]
-pub(crate) fn default_block_cache() -> Option<Arc<dyn DbCache>> {
-    #[cfg(feature = "foyer")]
-    {
-        return Some(Arc::new(crate::db_cache::foyer::FoyerCache::new_with_opts(
-            crate::db_cache::foyer::FoyerCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_BLOCK_CACHE_CAPACITY,
-                ..Default::default()
-            },
-        )));
-    }
-    #[cfg(feature = "moka")]
-    {
-        return Some(Arc::new(crate::db_cache::moka::MokaCache::new_with_opts(
-            crate::db_cache::moka::MokaCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_BLOCK_CACHE_CAPACITY,
-                time_to_live: None,
-                time_to_idle: None,
-            },
-        )));
-    }
-    None
-}
-
-#[allow(unreachable_code)]
-pub(crate) fn default_meta_cache() -> Option<Arc<dyn DbCache>> {
-    #[cfg(feature = "foyer")]
-    {
-        return Some(Arc::new(crate::db_cache::foyer::FoyerCache::new_with_opts(
-            crate::db_cache::foyer::FoyerCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_META_CACHE_CAPACITY,
-                ..Default::default()
-            },
-        )));
-    }
-    #[cfg(feature = "moka")]
-    {
-        return Some(Arc::new(crate::db_cache::moka::MokaCache::new_with_opts(
-            crate::db_cache::moka::MokaCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_META_CACHE_CAPACITY,
-                time_to_live: None,
-                time_to_idle: None,
-            },
-        )));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -3160,5 +3113,32 @@ mod tests {
 
         compactor.stop().await.expect("failed to stop compactor");
         db.close().await.expect("failed to close db");
+    }
+
+    #[test]
+    fn test_default_db_cache_and_db_clone_bound() {
+        // Public generic handles should not require `C: DbCache` on struct declarations.
+        #[allow(dead_code)]
+        struct UnconstrainedHandles<C>(
+            crate::Db<C>,
+            crate::DbBuilder<&'static str, C>,
+            crate::DbReader<C>,
+            crate::DbReaderBuilder<&'static str, C>,
+            crate::DbSnapshot<C>,
+            crate::DbTransaction<C>,
+            crate::DbIterator<C>,
+            crate::DbRecencyIterator<C>,
+            crate::SstReader<C>,
+            crate::SstFile<C>,
+        );
+
+        fn assert_clone<T: Clone>() {}
+        assert_clone::<crate::Db<crate::db_cache::test_utils::TestCache>>();
+
+        let has_default_cache = super::default_db_cache().is_some();
+        assert_eq!(
+            has_default_cache,
+            cfg!(any(feature = "foyer", feature = "moka"))
+        );
     }
 }

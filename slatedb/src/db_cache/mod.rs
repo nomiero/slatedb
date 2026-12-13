@@ -11,15 +11,12 @@
 //!
 //! To use the cache, you need to configure the [DbOptions](crate::config::DbOptions) with the desired cache implementation.
 
+use std::future::Future;
 use std::ops::{Bound, RangeBounds};
-#[cfg(feature = "foyer")]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::future::BoxFuture;
 use log::{debug, error, trace};
 use parking_lot::Mutex;
 
@@ -45,19 +42,133 @@ pub const DEFAULT_MAX_CAPACITY: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BLOCK_CACHE_CAPACITY: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_META_CACHE_CAPACITY: u64 = 128 * 1024 * 1024;
 
-/// A `FnOnce` returning a future that produces a [`CachedEntry`] on cache miss.
+/// The future a cache loader returns: it loads a [`CachedEntry`] on a cache miss.
 ///
-/// Used by [`DbCache::fetch`] to load an entry into the cache. The closure
-/// is invoked at most once per concurrent fetch group; subsequent callers for the same key
-/// receive the same result.
-pub type CacheLoader =
-    Box<dyn FnOnce() -> BoxFuture<'static, Result<CachedEntry, crate::Error>> + Send + 'static>;
+/// [`DbCache::fetch`] takes any `L: FnOnce() -> Fut` with `Fut: CacheLoadFuture`. The future is
+/// polled only on a miss; deduplicating or tiered caches may still call the closure to build the
+/// future when a concurrent load or disk tier supplies the entry.
+pub trait CacheLoadFuture:
+    Future<Output = Result<CachedEntry, crate::Error>> + Send + 'static
+{
+}
+
+impl<F> CacheLoadFuture for F where
+    F: Future<Output = Result<CachedEntry, crate::Error>> + Send + 'static
+{
+}
+
+/// Defines an enum with one cache per variant and implements [`DbCache`] for it. Each method
+/// calls the cache in the variant. Use it to choose a cache at runtime.
+///
+/// A variant may carry doc comments and at most one `#[cfg(...)]`, in that order.
+///
+/// ```
+/// # #[cfg(feature = "foyer")]
+/// slatedb::db_cache_enum! {
+///     pub enum MyCache {
+///         Foyer(slatedb::db_cache::foyer::FoyerCache),
+///         #[cfg(feature = "moka")]
+///         Moka(slatedb::db_cache::moka::MokaCache),
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! db_cache_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[doc = $doc:literal])*
+                $(#[cfg($cfg:meta)])?
+                $variant:ident($ty:ty $(,)?)
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis enum $name {
+            $(
+                $(#[doc = $doc])*
+                $(#[cfg($cfg)])?
+                $variant($ty)
+            ),*
+        }
+
+        #[allow(unused_variables)]
+        impl $crate::db_cache::DbCache for $name {
+            async fn get(
+                &self,
+                kind: $crate::db_cache::CacheKind,
+                key: &$crate::db_cache::CachedKey,
+            ) -> ::core::result::Result<
+                ::core::option::Option<$crate::db_cache::CachedEntry>,
+                $crate::Error,
+            > {
+                match *self {
+                    $($(#[cfg($cfg)])? Self::$variant(ref c) => c.get(kind, key).await),*
+                }
+            }
+
+            async fn insert(
+                &self,
+                key: $crate::db_cache::CachedKey,
+                value: $crate::db_cache::CachedEntry,
+            ) {
+                match *self {
+                    $($(#[cfg($cfg)])? Self::$variant(ref c) => c.insert(key, value).await),*
+                }
+            }
+
+            async fn remove(&self, key: &$crate::db_cache::CachedKey) {
+                match *self {
+                    $($(#[cfg($cfg)])? Self::$variant(ref c) => c.remove(key).await),*
+                }
+            }
+
+            fn entry_count(&self) -> u64 {
+                match *self {
+                    $($(#[cfg($cfg)])? Self::$variant(ref c) => c.entry_count()),*
+                }
+            }
+
+            async fn close(&self) -> ::core::result::Result<(), $crate::Error> {
+                match *self {
+                    $($(#[cfg($cfg)])? Self::$variant(ref c) => c.close().await),*
+                }
+            }
+
+            async fn flush_scope(
+                &self,
+                db_cache_id: u64,
+            ) -> ::core::result::Result<(), $crate::Error> {
+                match *self {
+                    $($(#[cfg($cfg)])? Self::$variant(ref c) => c.flush_scope(db_cache_id).await),*
+                }
+            }
+
+            async fn fetch<L, Fut>(
+                &self,
+                kind: $crate::db_cache::CacheKind,
+                key: $crate::db_cache::CachedKey,
+                loader: L,
+            ) -> ::core::result::Result<$crate::db_cache::CacheFetch, $crate::Error>
+            where
+                L: ::core::ops::FnOnce() -> Fut + ::core::marker::Send,
+                Fut: $crate::db_cache::CacheLoadFuture,
+            {
+                match *self {
+                    $($(#[cfg($cfg)])? Self::$variant(ref c) => c.fetch(kind, key, loader).await),*
+                }
+            }
+        }
+    };
+}
+
+pub use crate::db_cache_enum;
 
 /// A placeholder [`DbCache`] for a table store without a cache. It has no values.
 #[derive(Debug)]
 pub enum NoDbCache {}
 
-#[async_trait]
 impl DbCache for NoDbCache {
     async fn get(
         &self,
@@ -147,7 +258,6 @@ impl CacheFetch {
 /// Example:
 ///
 /// ```
-/// use async_trait::async_trait;
 /// use slatedb::{Db, Error};
 /// use slatedb::db_cache::{CacheKind, DbCache, CachedEntry, CachedKey};
 /// use slatedb::object_store::memory::InMemory;
@@ -178,13 +288,8 @@ impl CacheFetch {
 ///     }
 /// }
 ///
-/// #[async_trait]
 /// impl DbCache for MyCache {
-///     async fn get(
-///         &self,
-///         _kind: CacheKind,
-///         key: &CachedKey,
-///     ) -> Result<Option<CachedEntry>, Error> {
+///     async fn get(&self, _kind: CacheKind, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
 ///         let guard = self.inner.lock().unwrap();
 ///         Ok(guard.data.get(key).cloned())
 ///     }
@@ -220,19 +325,16 @@ impl CacheFetch {
 ///         .await;
 /// }
 /// ```
-#[async_trait]
 pub trait DbCache: Send + Sync + 'static {
     /// Returns the entry for `key`, or `None` on a miss. `kind` tells which SST section the
     /// entry holds.
-    async fn get(
+    fn get(
         &self,
-        _kind: CacheKind,
+        kind: CacheKind,
         key: &CachedKey,
-    ) -> Result<Option<CachedEntry>, crate::Error>;
-    async fn insert(&self, key: CachedKey, value: CachedEntry);
-    #[allow(dead_code)]
-    async fn remove(&self, key: &CachedKey);
-    #[allow(dead_code)]
+    ) -> impl Future<Output = Result<Option<CachedEntry>, crate::Error>> + Send;
+    fn insert(&self, key: CachedKey, value: CachedEntry) -> impl Future<Output = ()> + Send;
+    fn remove(&self, key: &CachedKey) -> impl Future<Output = ()> + Send;
     fn entry_count(&self) -> u64;
 
     /// Gracefully close the cache, flushing any in-memory state to disk.
@@ -248,14 +350,16 @@ pub trait DbCache: Send + Sync + 'static {
     /// that uses it. This allows a single cache to be safely shared across
     /// multiple databases without the first `close()` disabling it for the
     /// others.
-    async fn close(&self) -> Result<(), crate::Error> {
-        Ok(())
+    fn close(&self) -> impl Future<Output = Result<(), crate::Error>> + Send {
+        async { Ok(()) }
     }
 
     /// Move every entry for this db_cache_id from memory to disk.
-    async fn flush_scope(&self, db_cache_id: u64) -> Result<(), crate::Error> {
-        let _ = db_cache_id;
-        Ok(())
+    fn flush_scope(
+        &self,
+        _db_cache_id: u64,
+    ) -> impl Future<Output = Result<(), crate::Error>> + Send {
+        async { Ok(()) }
     }
 
     /// Fetch an entry, invoking `loader` on cache miss.
@@ -271,18 +375,116 @@ pub trait DbCache: Send + Sync + 'static {
     /// share its result. The default implementation does **not** dedup; it simply does a
     /// get-miss-load-insert. Override in implementations whose backing cache exposes a
     /// dedup-aware fetch primitive (e.g. foyer's `Cache::fetch`).
-    async fn fetch(
+    fn fetch<L, Fut>(
         &self,
         kind: CacheKind,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        if let Some(entry) = self.get(kind, &key).await? {
-            return Ok(CacheFetch::hit(entry));
+        loader: L,
+    ) -> impl Future<Output = Result<CacheFetch, crate::Error>> + Send
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
+        async move {
+            if let Some(entry) = self.get(kind, &key).await? {
+                return Ok(CacheFetch::hit(entry));
+            }
+            let entry = loader().await?;
+            self.insert(key, entry.clone()).await;
+            Ok(CacheFetch::miss(entry))
         }
-        let entry = loader().await?;
-        self.insert(key, entry.clone()).await;
-        Ok(CacheFetch::miss(entry))
+    }
+}
+
+impl<C: DbCache + ?Sized> DbCache for Arc<C> {
+    fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> impl Future<Output = Result<Option<CachedEntry>, crate::Error>> + Send {
+        (**self).get(kind, key)
+    }
+
+    fn insert(&self, key: CachedKey, value: CachedEntry) -> impl Future<Output = ()> + Send {
+        (**self).insert(key, value)
+    }
+
+    fn remove(&self, key: &CachedKey) -> impl Future<Output = ()> + Send {
+        (**self).remove(key)
+    }
+
+    fn entry_count(&self) -> u64 {
+        (**self).entry_count()
+    }
+
+    fn close(&self) -> impl Future<Output = Result<(), crate::Error>> + Send {
+        (**self).close()
+    }
+
+    fn flush_scope(
+        &self,
+        db_cache_id: u64,
+    ) -> impl Future<Output = Result<(), crate::Error>> + Send {
+        (**self).flush_scope(db_cache_id)
+    }
+
+    fn fetch<L, Fut>(
+        &self,
+        kind: CacheKind,
+        key: CachedKey,
+        loader: L,
+    ) -> impl Future<Output = Result<CacheFetch, crate::Error>> + Send
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
+        (**self).fetch(kind, key, loader)
+    }
+}
+
+impl<C: DbCache + ?Sized> DbCache for Box<C> {
+    fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> impl Future<Output = Result<Option<CachedEntry>, crate::Error>> + Send {
+        (**self).get(kind, key)
+    }
+
+    fn insert(&self, key: CachedKey, value: CachedEntry) -> impl Future<Output = ()> + Send {
+        (**self).insert(key, value)
+    }
+
+    fn remove(&self, key: &CachedKey) -> impl Future<Output = ()> + Send {
+        (**self).remove(key)
+    }
+
+    fn entry_count(&self) -> u64 {
+        (**self).entry_count()
+    }
+
+    fn close(&self) -> impl Future<Output = Result<(), crate::Error>> + Send {
+        (**self).close()
+    }
+
+    fn flush_scope(
+        &self,
+        db_cache_id: u64,
+    ) -> impl Future<Output = Result<(), crate::Error>> + Send {
+        (**self).flush_scope(db_cache_id)
+    }
+
+    fn fetch<L, Fut>(
+        &self,
+        kind: CacheKind,
+        key: CachedKey,
+        loader: L,
+    ) -> impl Future<Output = Result<CacheFetch, crate::Error>> + Send
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
+        (**self).fetch(kind, key, loader)
     }
 }
 
@@ -537,11 +739,11 @@ impl CachedEntry {
     }
 }
 
-pub struct SplitCache {
+pub struct SplitCache<B = NoDbCache, M = NoDbCache> {
     // Cache for block data
-    block_cache: Option<Arc<dyn DbCache>>,
+    block_cache: Option<Arc<B>>,
     // Cache for indices and filters
-    meta_cache: Option<Arc<dyn DbCache>>,
+    meta_cache: Option<Arc<M>>,
 }
 
 impl SplitCache {
@@ -551,17 +753,29 @@ impl SplitCache {
             meta_cache: None,
         }
     }
+}
 
-    pub fn with_block_cache(mut self, cache: Option<Arc<dyn DbCache>>) -> Self {
-        self.block_cache = cache;
-        self
+impl<B: DbCache, M: DbCache> SplitCache<B, M> {
+    pub fn with_block_cache<B2: DbCache>(self, cache: Option<Arc<B2>>) -> SplitCache<B2, M> {
+        SplitCache {
+            block_cache: cache,
+            meta_cache: self.meta_cache,
+        }
     }
 
-    pub fn with_meta_cache(mut self, cache: Option<Arc<dyn DbCache>>) -> Self {
-        self.meta_cache = cache;
-        self
+    pub fn with_meta_cache<M2: DbCache>(self, cache: Option<Arc<M2>>) -> SplitCache<B, M2> {
+        SplitCache {
+            block_cache: self.block_cache,
+            meta_cache: cache,
+        }
     }
 
+    /// Compatibility no-op; [`SplitCache::new`] and the `with_*` methods return a [`SplitCache`]
+    /// directly.
+    #[deprecated(
+        since = "0.19.0",
+        note = "SplitCache::new() and with_*() return a SplitCache directly; build() is a no-op."
+    )]
     pub fn build(self) -> Self {
         self
     }
@@ -573,11 +787,7 @@ impl Default for SplitCache {
     }
 }
 
-/// The cache that a database uses when the caller sets no cache.
-pub type DefaultDbCache = SplitCache;
-
-#[async_trait]
-impl DbCache for SplitCache {
+impl<B: DbCache, M: DbCache> DbCache for SplitCache<B, M> {
     async fn get(
         &self,
         kind: CacheKind,
@@ -666,12 +876,16 @@ impl DbCache for SplitCache {
         block_result.and(meta_result)
     }
 
-    async fn fetch(
+    async fn fetch<L, Fut>(
         &self,
         kind: CacheKind,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
+        loader: L,
+    ) -> Result<CacheFetch, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
         match kind {
             CacheKind::Block => match &self.block_cache {
                 Some(cache) => cache.fetch(kind, key, loader).await,
@@ -810,7 +1024,6 @@ impl<C: DbCache> DbCacheWrapper<C> {
     }
 }
 
-#[async_trait]
 impl<C: DbCache> DbCache for DbCacheWrapper<C> {
     async fn get(
         &self,
@@ -856,12 +1069,16 @@ impl<C: DbCache> DbCache for DbCacheWrapper<C> {
         }
     }
 
-    async fn fetch(
+    async fn fetch<L, Fut>(
         &self,
         kind: CacheKind,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
+        loader: L,
+    ) -> Result<CacheFetch, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
         let scoped_key = self.scoped_key(&key);
         let result = self.cache.fetch(kind, scoped_key, loader).await;
         self.record_fetch_outcome(kind, &result);
@@ -869,27 +1086,43 @@ impl<C: DbCache> DbCache for DbCacheWrapper<C> {
     }
 }
 
-/// Tracks whether this caller ran the loader.
 #[cfg(feature = "foyer")]
-#[derive(Clone)]
-struct LoaderRan(Arc<AtomicBool>);
+type DefaultInnerCache = foyer::FoyerCache;
+#[cfg(all(not(feature = "foyer"), feature = "moka"))]
+type DefaultInnerCache = moka::MokaCache;
+#[cfg(not(any(feature = "foyer", feature = "moka")))]
+type DefaultInnerCache = NoDbCache;
 
-#[cfg(feature = "foyer")]
-impl LoaderRan {
-    fn was_called(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
+/// The cache that a database uses when the caller sets no cache. It is a [`SplitCache`] of
+/// `foyer` caches, `moka` caches, or no caches, in that order of preference.
+pub type DefaultDbCache = SplitCache<DefaultInnerCache, DefaultInnerCache>;
+
+#[cfg(any(feature = "foyer", feature = "moka"))]
+pub(crate) fn new_default_db_cache() -> DefaultDbCache {
+    SplitCache::new()
+        .with_block_cache(default_inner_cache(DEFAULT_BLOCK_CACHE_CAPACITY))
+        .with_meta_cache(default_inner_cache(DEFAULT_META_CACHE_CAPACITY))
 }
 
 #[cfg(feature = "foyer")]
-fn instrumented_loader(loader: CacheLoader) -> (CacheLoader, LoaderRan) {
-    let flag = Arc::new(AtomicBool::new(false));
-    let flag_for_closure = flag.clone();
-    let wrapped: CacheLoader = Box::new(move || {
-        flag_for_closure.store(true, Ordering::Relaxed);
-        loader()
-    });
-    (wrapped, LoaderRan(flag))
+fn default_inner_cache(max_capacity: u64) -> Option<Arc<DefaultInnerCache>> {
+    Some(Arc::new(foyer::FoyerCache::new_with_opts(
+        foyer::FoyerCacheOptions {
+            max_capacity,
+            ..Default::default()
+        },
+    )))
+}
+
+#[cfg(all(not(feature = "foyer"), feature = "moka"))]
+fn default_inner_cache(max_capacity: u64) -> Option<Arc<DefaultInnerCache>> {
+    Some(Arc::new(moka::MokaCache::new_with_opts(
+        moka::MokaCacheOptions {
+            max_capacity,
+            time_to_live: None,
+            time_to_idle: None,
+        },
+    )))
 }
 
 pub mod stats {
@@ -918,6 +1151,7 @@ pub mod stats {
     }
 
     impl DbCacheStats {
+        /// Returns the hit and miss counters for `kind`.
         pub(super) fn hit_miss(
             &self,
             kind: super::CacheKind,
@@ -975,14 +1209,12 @@ pub mod stats {
 pub(crate) mod test_utils {
     use crate::db_cache::CacheKind;
     use crate::db_cache::{CachedEntry, CachedKey, DbCache};
-    use async_trait::async_trait;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     /// A cache that always returns an error from get operations.
     pub(crate) struct FailingCache;
 
-    #[async_trait]
     impl DbCache for FailingCache {
         async fn get(
             &self,
@@ -1029,7 +1261,6 @@ pub(crate) mod test_utils {
         }
     }
 
-    #[async_trait]
     impl DbCache for TestCache {
         async fn get(
             &self,
@@ -1075,11 +1306,11 @@ pub(crate) mod test_utils {
 
 #[cfg(test)]
 mod tests {
+    use super::CacheLoadFuture;
     use super::{CacheKind, CacheOwner};
 
     use crate::db_cache::{
-        CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache, DbCacheWrapper,
-        SplitCache,
+        CacheFetch, CacheLookup, CachedEntry, CachedKey, DbCache, DbCacheWrapper, SplitCache,
     };
     use crate::db_state::SsTableId;
     use crate::filter_policy::{BloomFilterPolicy, FilterPolicy, NamedFilter};
@@ -1114,7 +1345,6 @@ mod tests {
             entry: CachedEntry,
         }
 
-        #[async_trait::async_trait]
         impl DbCache for ReportedLookupCache {
             async fn get(
                 &self,
@@ -1128,12 +1358,16 @@ mod tests {
             fn entry_count(&self) -> u64 {
                 0
             }
-            async fn fetch(
+            async fn fetch<L, Fut>(
                 &self,
                 _: CacheKind,
                 _: CachedKey,
-                _: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
+                _: L,
+            ) -> Result<CacheFetch, crate::Error>
+            where
+                L: FnOnce() -> Fut + Send,
+                Fut: CacheLoadFuture,
+            {
                 Ok(CacheFetch {
                     entry: self.entry.clone(),
                     lookup: self.lookup,
@@ -1163,8 +1397,7 @@ mod tests {
                     1,
                 );
                 let key = CachedKey::from((SST_ID, 0));
-                let loader: CacheLoader =
-                    Box::new(|| panic!("This cache supplies its own result."));
+                let loader = || async { panic!("This cache supplies its own result.") };
                 let fetch = cache.fetch(kind, key, loader).await.unwrap();
                 assert_eq!(fetch.lookup, lookup);
                 assert!(Arc::ptr_eq(&fetch.entry.block().unwrap(), &block));
@@ -1188,39 +1421,52 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::test_cache(Arc::new(TestCache::new()), true)]
-    #[case::split_cache(Arc::new(SplitCache::new()), false)]
-    #[case::split_cache_with_delegates(
-        Arc::new(
-            SplitCache::new()
-                .with_block_cache(Some(Arc::new(TestCache::new())))
-                .with_meta_cache(Some(Arc::new(TestCache::new())))
-        ),
-        true
-    )]
-    #[cfg_attr(feature = "foyer", case::foyer(Arc::new(FoyerCache::new()), true))]
-    #[cfg_attr(
-        feature = "foyer",
-        case::foyer_hybrid(
-            Arc::new(FoyerHybridCache::new_with_cache(
-                HybridCacheBuilder::new()
-                    .memory(1024 * 1024)
-                    .with_weighter(|_, v: &CachedEntry| v.size())
-                    .storage()
-                    .build()
-                    .await
-                    .unwrap()
-            )),
-            true
-        )
-    )]
-    #[cfg_attr(feature = "moka", case::moka(Arc::new(MokaCache::new()), true))]
     #[tokio::test]
-    async fn test_fetch_lookup_outcomes(
-        #[case] cache: Arc<dyn DbCache>,
-        #[case] retains_entries: bool,
-    ) {
+    async fn test_fetch_lookup_outcomes_test_cache() {
+        check_fetch_lookup_outcomes(Arc::new(TestCache::new()), true).await;
+    }
+
+    #[tokio::test]
+    async fn test_fetch_lookup_outcomes_split_cache() {
+        check_fetch_lookup_outcomes(Arc::new(SplitCache::new()), false).await;
+    }
+
+    #[tokio::test]
+    async fn test_fetch_lookup_outcomes_split_cache_with_delegates() {
+        let cache = SplitCache::new()
+            .with_block_cache(Some(Arc::new(TestCache::new())))
+            .with_meta_cache(Some(Arc::new(TestCache::new())));
+        check_fetch_lookup_outcomes(Arc::new(cache), true).await;
+    }
+
+    #[cfg(feature = "foyer")]
+    #[tokio::test]
+    async fn test_fetch_lookup_outcomes_foyer() {
+        check_fetch_lookup_outcomes(Arc::new(FoyerCache::new()), true).await;
+    }
+
+    #[cfg(feature = "foyer")]
+    #[tokio::test]
+    async fn test_fetch_lookup_outcomes_foyer_hybrid() {
+        let cache = FoyerHybridCache::new_with_cache(
+            HybridCacheBuilder::new()
+                .memory(1024 * 1024)
+                .with_weighter(|_, v: &CachedEntry| v.size())
+                .storage()
+                .build()
+                .await
+                .unwrap(),
+        );
+        check_fetch_lookup_outcomes(Arc::new(cache), true).await;
+    }
+
+    #[cfg(feature = "moka")]
+    #[tokio::test]
+    async fn test_fetch_lookup_outcomes_moka() {
+        check_fetch_lookup_outcomes(Arc::new(MokaCache::new()), true).await;
+    }
+
+    async fn check_fetch_lookup_outcomes<C: DbCache>(cache: Arc<C>, retains_entries: bool) {
         let kinds = [
             CacheKind::Block,
             CacheKind::Index,
@@ -1236,7 +1482,7 @@ mod tests {
             let block = Arc::new(builder.build().unwrap());
             for attempt in 0..2 {
                 let entry = CachedEntry::with_block(&block);
-                let loader: CacheLoader = Box::new(move || Box::pin(async move { Ok(entry) }));
+                let loader = move || async move { Ok(entry) };
                 let fetch = cache.fetch(kind, key.clone(), loader).await.unwrap();
                 assert_eq!(
                     fetch.lookup,
@@ -1258,31 +1504,27 @@ mod tests {
         let key = CachedKey::from((SST_ID, 0));
         let loader_started = Arc::new(tokio::sync::Notify::new());
         let release_loader = Arc::new(tokio::sync::Notify::new());
-        let loader: CacheLoader = {
+        let loader = {
             let loader_started = loader_started.clone();
             let release_loader = release_loader.clone();
-            Box::new(move || {
-                Box::pin(async move {
-                    loader_started.notify_one();
-                    release_loader.notified().await;
-                    let mut builder = BlockBuilder::new_latest(4096);
-                    assert!(builder
-                        .add(RowEntry::new_value(b"key", b"value", 0))
-                        .unwrap());
-                    Ok(CachedEntry::with_block(&builder.build().unwrap()))
-                })
-            })
+            move || async move {
+                loader_started.notify_one();
+                release_loader.notified().await;
+                let mut builder = BlockBuilder::new_latest(4096);
+                assert!(builder
+                    .add(RowEntry::new_value(b"key", b"value", 0))
+                    .unwrap());
+                Ok(CachedEntry::with_block(&builder.build().unwrap()))
+            }
         };
         let first = cache.fetch(CacheKind::Block, key.clone(), loader);
         tokio::pin!(first);
         assert!(futures::poll!(&mut first).is_pending());
         loader_started.notified().await;
 
-        let second = cache.fetch(
-            CacheKind::Block,
-            key,
-            Box::new(|| panic!("The concurrent fetch must share the first loader.")),
-        );
+        let second = cache.fetch(CacheKind::Block, key, || async {
+            panic!("The concurrent fetch must share the first loader.")
+        });
         tokio::pin!(second);
         assert!(futures::poll!(&mut second).is_pending());
         release_loader.notify_one();
@@ -1300,7 +1542,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_should_count_filter_hits(
-        cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>),
+        cache: (TestWrapper, Arc<DefaultMetricsRecorder>),
         #[future(awt)] sst: EncodedSsTable,
     ) {
         let (cache, registry) = cache;
@@ -1336,7 +1578,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_should_count_filter_misses(cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>)) {
+    async fn test_should_count_filter_misses(cache: (TestWrapper, Arc<DefaultMetricsRecorder>)) {
         let (cache, registry) = cache;
         // given:
         let key = CachedKey::from((SST_ID, 12345u64));
@@ -1368,7 +1610,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_should_count_index_hits(
-        cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>),
+        cache: (TestWrapper, Arc<DefaultMetricsRecorder>),
         #[future(awt)] sst: EncodedSsTable,
     ) {
         let (cache, registry) = cache;
@@ -1407,7 +1649,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_should_count_index_misses(cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>)) {
+    async fn test_should_count_index_misses(cache: (TestWrapper, Arc<DefaultMetricsRecorder>)) {
         let (cache, registry) = cache;
         // given:
         let key = CachedKey::from((SST_ID, 12345u64));
@@ -1439,7 +1681,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_should_count_data_block_hits(
-        cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>),
+        cache: (TestWrapper, Arc<DefaultMetricsRecorder>),
         sst_format: SsTableFormat,
         #[future(awt)] sst: EncodedSsTable,
     ) {
@@ -1482,7 +1724,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_should_count_data_block_misses(
-        cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>),
+        cache: (TestWrapper, Arc<DefaultMetricsRecorder>),
     ) {
         let (cache, registry) = cache;
         // given:
@@ -1514,7 +1756,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_should_count_stats_hits(cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>)) {
+    async fn test_should_count_stats_hits(cache: (TestWrapper, Arc<DefaultMetricsRecorder>)) {
         let (cache, registry) = cache;
         // given:
         let key = CachedKey::from((SST_ID, 12345u64));
@@ -1549,7 +1791,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_should_count_stats_misses(cache: (DbCacheWrapper, Arc<DefaultMetricsRecorder>)) {
+    async fn test_should_count_stats_misses(cache: (TestWrapper, Arc<DefaultMetricsRecorder>)) {
         let (cache, registry) = cache;
         // given:
         let key = CachedKey::from((SST_ID, 12345u64));
@@ -1750,8 +1992,7 @@ mod tests {
         let meta = Arc::new(TestCache::new());
         let split = SplitCache::new()
             .with_block_cache(Some(Arc::new(super::test_utils::FailingCache)))
-            .with_meta_cache(Some(meta.clone()))
-            .build();
+            .with_meta_cache(Some(meta.clone()));
         let key = CachedKey::from((SST_ID, 6u64));
         meta.insert(
             key.clone(),
@@ -1860,14 +2101,15 @@ mod tests {
         assert_eq!(clamps.load(Ordering::Relaxed), 1);
     }
 
+    type TestWrapper = DbCacheWrapper<SplitCache<TestCache, TestCache>>;
+
     #[fixture]
-    fn cache() -> (DbCacheWrapper, Arc<DefaultMetricsRecorder>) {
+    fn cache() -> (TestWrapper, Arc<DefaultMetricsRecorder>) {
         let recorder = Arc::new(DefaultMetricsRecorder::new());
         let helper = MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default());
         let cache = SplitCache::new()
             .with_block_cache(Some(Arc::new(TestCache::new())))
-            .with_meta_cache(Some(Arc::new(TestCache::new())))
-            .build();
+            .with_meta_cache(Some(Arc::new(TestCache::new())));
 
         let wrapper = DbCacheWrapper::new(
             Arc::new(cache),
@@ -1896,7 +2138,6 @@ mod tests {
     /// `close()` must not reach the inner cache.
     #[tokio::test]
     async fn test_unowned_wrapper_suppresses_close_and_forwards_overrides() {
-        use crate::db_cache::CacheLoader;
         use crate::format::block::Block;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1915,7 +2156,6 @@ mod tests {
             marker: CachedEntry,
         }
 
-        #[async_trait::async_trait]
         impl DbCache for ProbeCache {
             async fn get(
                 &self,
@@ -1937,12 +2177,16 @@ mod tests {
                 self.flush_scope_called.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            async fn fetch(
+            async fn fetch<L, Fut>(
                 &self,
                 _kind: CacheKind,
                 _: CachedKey,
-                _: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
+                _: L,
+            ) -> Result<CacheFetch, crate::Error>
+            where
+                L: FnOnce() -> Fut + Send,
+                Fut: CacheLoadFuture,
+            {
                 Ok(CacheFetch::hit(self.marker.clone()))
             }
         }
@@ -1962,9 +2206,7 @@ mod tests {
         )
         .with_owner(CacheOwner::Caller);
 
-        let loader = || -> CacheLoader {
-            Box::new(|| Box::pin(async { Ok(CachedEntry::with_block(&build_block(b"loader"))) }))
-        };
+        let loader = || || async { Ok(CachedEntry::with_block(&build_block(b"loader"))) };
         let key = || CachedKey::from((SST_ID, 0u64));
 
         let fetched = [
@@ -2004,5 +2246,44 @@ mod tests {
             probe.flush_scope_called.load(Ordering::SeqCst),
             "flush_to_disk was not forwarded to the inner cache as flush_scope"
         );
+    }
+
+    #[tokio::test]
+    async fn test_db_cache_enum_cfg_variants_and_hygiene() {
+        use crate::db_cache::db_cache_enum;
+
+        // Shadow `Result` with a 1-arg alias to verify macro prelude hygiene.
+        #[allow(dead_code)]
+        type Result<T> = ::core::result::Result<T, ()>;
+
+        db_cache_enum! {
+            enum CfgCache {
+                /// Active in test builds.
+                #[cfg(test)]
+                Active(TestCache),
+                /// Configured out in test builds.
+                #[cfg(not(test))]
+                Disabled(super::NoDbCache),
+            }
+        }
+
+        db_cache_enum! {
+            enum AllDisabledCache {
+                #[cfg(not(test))]
+                DisabledA(TestCache),
+                #[cfg(not(test))]
+                DisabledB(super::NoDbCache),
+            }
+        }
+
+        fn assert_db_cache<C: DbCache>() {}
+        assert_db_cache::<AllDisabledCache>();
+        assert_db_cache::<Arc<TestCache>>();
+        assert_db_cache::<Box<TestCache>>();
+
+        let cache = Arc::new(CfgCache::Active(TestCache::new()));
+        check_fetch_lookup_outcomes(cache, true).await;
+        check_fetch_lookup_outcomes(Arc::new(Arc::new(TestCache::new())), true).await;
+        check_fetch_lookup_outcomes(Arc::new(Box::new(TestCache::new())), true).await;
     }
 }

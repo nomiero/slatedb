@@ -132,7 +132,7 @@ fn filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
     )]
 }
 
-fn cache() -> Arc<SplitCache> {
+fn cache() -> Arc<SplitCache<FoyerCache, FoyerCache>> {
     let cache = |capacity| {
         Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
             max_capacity: capacity,
@@ -142,8 +142,7 @@ fn cache() -> Arc<SplitCache> {
     Arc::new(
         SplitCache::new()
             .with_block_cache(Some(cache(256 * 1024 * 1024)))
-            .with_meta_cache(Some(cache(64 * 1024 * 1024)))
-            .build(),
+            .with_meta_cache(Some(cache(64 * 1024 * 1024))),
     )
 }
 
