@@ -165,12 +165,19 @@ impl FoyerHybridCache {
         L: FnOnce() -> Fut + Send,
         Fut: CacheLoadFuture,
     {
-        // foyer calls this closure before it looks up the cache and drops the future on a hit.
-        // So the future, not the closure, records that the loader ran.
+        // A memory hit returns here without calling the loader: foyer builds the
+        // fetch future before checking the cache.
+        if let Some(entry) = self.inner.memory().get(&key) {
+            return Ok(CacheFetch::hit(entry.value().clone()));
+        }
+        // foyer calls this closure before checking the disk tier or in-flight fetches and drops
+        // the future on a hit. So the future, not the closure, records that the loader ran.
         let loader_ran = Arc::new(AtomicBool::new(false));
         let ran = loader_ran.clone();
         let fetch = self.inner.get_or_fetch(&key, move || {
-            let load = loader();
+            // The loader future is large, and foyer moves it several times on a miss. Box it once
+            // here, so foyer moves a pointer and not the future.
+            let load = Box::pin(loader());
             async move {
                 ran.store(true, Ordering::Relaxed);
                 load.await
@@ -266,9 +273,13 @@ mod tests {
             .unwrap();
         assert_eq!(first.lookup, CacheLookup::Miss);
         let second = cache
-            .fetch(CacheKind::Block, key.clone(), || async {
-                panic!("A memory hit must not poll the loader future.")
-            })
+            .fetch(
+                CacheKind::Block,
+                key.clone(),
+                || -> std::future::Ready<Result<CachedEntry, crate::Error>> {
+                    panic!("A memory hit must not call the loader.")
+                },
+            )
             .await
             .unwrap();
         assert_eq!(second.lookup, CacheLookup::Hit);
